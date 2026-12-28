@@ -120,7 +120,7 @@ A self-hosted Hub can connect one Kaneo project to one webhook trigger. Only use
    - `PASEO_HUB_KANEO_ENDPOINT_ID` and `PASEO_HUB_KANEO_ENDPOINT_TOKEN` are the Hub trigger's `wh_...` ID and `whsec_...` secret. Update the token and restart Hub whenever you rotate the trigger secret.
 
 3. In Kaneo, configure a generic webhook for task status changes. Set the URL to `https://<hub-host>/api/integrations/kaneo/events` and the signing secret to the value of `PASEO_HUB_KANEO_SECRET`. Replacing an existing webhook stops delivery to its previous destination.
-4. Add the label to one test task, then move it into the selected column. Check Hub activity for one run. Hub verifies the signature and a five-minute timestamp window, then reads the current task and labels. The task title and description count toward the 32 KiB delivery limit. Slow reads can cause the webhook to time out before Hub queues a run.
+4. Add the label to one test task, then move it into the selected column. Check Hub activity for one run. Hub verifies the signature and a five-minute timestamp window, saves the transition, and returns HTTP `202` with a `receiptId`. A worker reads the current task and labels before it queues the run. The task title and description count toward the 32 KiB delivery limit.
 
 ### Require one reply on the triggering task
 
@@ -144,6 +144,30 @@ prompt: |
   with the same result in output.summary.
 ```
 
-On the first eligible move, check for one run and one comment on that task. Replaying the identical signed request within five minutes should return the same run ID while the task is still eligible. An unsigned request, a comment event, or a move without the label should start no run.
+On the first eligible move, check for one run and one comment on that task. Replaying the identical signed request within five minutes returns the same receipt ID. Hub skips overlapping moves for an active card. After a run ends, moving the card out and back can start another run. An unsigned request, a comment event, or a move without the label should start no run.
 
 Hub rejects `finish_execution` until it records a successful `reply`. The grant targets only the verified task. Ordinary Bearer webhook requests cannot use it. A reply can precede a later failure, and a crash can leave no comment. Check the run in Activity before treating it as complete. The task stays in its current column.
+
+### Inspect and retry a Kaneo delivery
+
+A Kaneo receipt confirms that Hub saved the move. A missing label or changed status can still prevent a run. The generic Bearer webhook endpoint continues to return a `runId`.
+
+Hub tries the Kaneo reads up to four times for network failures, timeouts, HTTP `429`, and server errors. An interrupted worker leaves a 30-second lease. A worker can recover the receipt after the lease expires. Hub logs the receipt ID and failure code for stalled deliveries.
+
+Use a Hub credential with the `runs:dispatch` scope in the trigger's organization to check a receipt.
+
+```sh
+curl -sS "$HUB_URL/api/integrations/kaneo/deliveries" \
+  -H "Authorization: Bearer $HUB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"status","receiptId":"<receipt-id>"}'
+```
+
+| State        | What to do                                                                  |
+| ------------ | --------------------------------------------------------------------------- |
+| `pending`    | Wait for the current attempt or its retry.                                  |
+| `ignored`    | Check the project, status, label and any active run.                        |
+| `dispatched` | Look up the returned `runId` in Activity before taking further action.      |
+| `failed`     | Check `reason`, correct the problem and confirm the card is still eligible. |
+
+For example, `kaneo_http_403` means the service account needs access and `task_too_large` means you need to shorten the card. To retry a failed receipt, send the same request with `"action":"retry"`. Hub accepts a retry only when the receipt has no run. It rechecks the trigger revision, credentials and current task. After a trigger change, verify the new configuration and make a fresh move.
